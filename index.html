@@ -96,6 +96,16 @@
   .note{font-size:13px;color:var(--muted);margin-top:10px}
   .hint{font-size:12px;color:var(--muted);letter-spacing:.04em;margin-top:14px;text-transform:uppercase}
 
+  /* Примерка цвета на фото клиента */
+  .trygrid{display:grid;grid-template-columns:1.25fr .75fr;gap:30px;align-items:start}
+  .drop{border:2px dashed var(--line);border-radius:16px;background:var(--panel);padding:22px;text-align:center}
+  .drop.over{border-color:var(--gold);background:#453522}
+  #tryCanvas{width:100%;border-radius:12px;display:block}
+  .tstatus{margin-top:12px;font-size:14px;color:var(--muted);min-height:20px}
+  .orderbox{background:rgba(201,163,92,.10);border:1px solid var(--line);border-radius:12px;padding:16px;margin:16px 0;font-size:15px}
+  .orderbox .btn{margin-top:10px}
+  @media (max-width:900px){.trygrid{grid-template-columns:1fr}}
+
   /* До-после */
   .ba{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:40px}
   .ba figure{border-radius:16px;overflow:hidden;border:1px solid var(--line);position:relative}
@@ -287,6 +297,40 @@
   </div>
 </section>
 
+<section id="try">
+  <div class="wrap">
+    <div class="reveal">
+      <div class="eyebrow">Примерка онлайн</div>
+      <h2>Попробуйте: ваш диван в новом цвете</h2>
+      <p class="sub">Сфотографируйте свою мебель, загрузите снимок сюда — и перекрашивайте его в цвета тканей. Вся обработка происходит прямо в вашем браузере: фото не уходит на сервер и никуда не передаётся.</p>
+    </div>
+    <div class="trygrid reveal">
+      <div class="drop" id="drop">
+        <input type="file" id="fileInp" accept="image/*" hidden>
+        <div id="dropHint">
+          <p style="margin-bottom:14px"><b>Перетащите фото мебели сюда</b><br><span style="color:var(--muted);font-size:14px">или выберите файл, мы всё сделаем сами</span></p>
+          <button class="btn" id="pickBtn" type="button">Выбрать фото</button>
+          <button class="btn ghost" id="demoBtn" type="button">Пример: диван из мастерской</button>
+        </div>
+        <canvas id="tryCanvas" hidden></canvas>
+        <div class="tstatus" id="tryStatus"></div>
+      </div>
+      <div id="tryPanel" hidden>
+        <div class="swatches" id="trySwatches" style="margin-top:0"></div>
+        <div class="fname" id="tryName">Оригинал</div>
+        <p class="note">Цвет на экране примерный — точный оттенок покажем по образцу ткани в мастерской или привезём образцы на замер.</p>
+        <label class="note" style="display:block;margin-top:6px"><input type="checkbox" id="showMask"> показать контур выделения</label>
+        <div class="orderbox">
+          Выбрано: <b id="orderColor">оригинал</b>
+          <br><a class="btn" href="tel:+79160893366">Позвонить и назвать цвет</a>
+          <p class="note" style="margin-top:10px">В боевой версии здесь будет кнопка «Отправить мастеру» — фото с выбранным цветом уйдёт в мессенджер мастерской.</p>
+        </div>
+        <button class="btn ghost" id="resetBtn" type="button">Загрузить другое фото</button>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section style="background:var(--ink2)">
   <div class="wrap">
     <div class="reveal">
@@ -402,6 +446,7 @@
   </div>
 </footer>
 
+<script src="models/ort.wasm.min.js"></script>
 <script>
   // Шапка при скролле
   var header = document.getElementById('header');
@@ -536,6 +581,187 @@
   // Видео: если вдруг не играет — останется постер
   var hv = document.getElementById('heroVideo');
   hv.play && hv.play().catch(function(){});
+
+  // ==== Примерка цвета на фото клиента (всё в браузере) ====
+  (function(){
+    var MODEL_URL = 'models/silueta.onnx';
+    var drop = document.getElementById('drop'), hint = document.getElementById('dropHint'),
+        canvas = document.getElementById('tryCanvas'), tstatus = document.getElementById('tryStatus'),
+        panel = document.getElementById('tryPanel'), fileInp = document.getElementById('fileInp'),
+        trySw = document.getElementById('trySwatches'), tryName = document.getElementById('tryName'),
+        orderColor = document.getElementById('orderColor'), showMask = document.getElementById('showMask');
+    var img = new Image();
+    var maskCanvas = document.createElement('canvas'), tintCanvas = document.createElement('canvas');
+    var sessionPromise = null, curColor = '', ready = false;
+    // проверяем, умеет ли canvas смешивать цвет ('color') — иначе запасной вариант
+    var blendOK = (function(){
+      var c = document.createElement('canvas').getContext('2d');
+      c.globalCompositeOperation = 'color';
+      return c.globalCompositeOperation === 'color';
+    })();
+
+    function setStatus(t){ tstatus.textContent = t || ''; }
+
+    function loadModelBuf(){
+      return fetch(MODEL_URL).then(function(r){
+        var total = +r.headers.get('content-length') || 44 * 1024 * 1024;
+        var rd = r.body.getReader(), chunks = [], got = 0;
+        function read(){
+          return rd.read().then(function(res){
+            if (res.done) return;
+            chunks.push(res.value); got += res.value.length;
+            setStatus('Загружаем модель (один раз, ~44 МБ): ' + Math.min(99, Math.round(got / total * 100)) + '%');
+            return read();
+          });
+        }
+        return read().then(function(){
+          var buf = new Uint8Array(got), off = 0;
+          chunks.forEach(function(c){ buf.set(c, off); off += c.length; });
+          return buf;
+        });
+      });
+    }
+    function getSession(){
+      if (!sessionPromise){
+        ort.env.wasm.wasmPaths = 'models/';
+        ort.env.wasm.numThreads = 1;
+        setStatus('Подготавливаем нейросеть…');
+        sessionPromise = loadModelBuf().then(function(buf){
+          setStatus('Запускаем нейросеть…');
+          return ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+        });
+      }
+      return sessionPromise;
+    }
+
+    function render(){
+      if (!ready) return;
+      var ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      if (curColor){
+        var off = document.createElement('canvas');
+        off.width = canvas.width; off.height = canvas.height;
+        var octx = off.getContext('2d');
+        octx.drawImage(img, 0, 0, off.width, off.height);
+        octx.filter = 'blur(2px)';
+        octx.globalCompositeOperation = 'destination-in';
+        octx.drawImage(maskCanvas, 0, 0, off.width, off.height);
+        if (blendOK){
+          octx.filter = 'none';
+          octx.globalCompositeOperation = 'color';
+          octx.fillStyle = curColor;
+          octx.fillRect(0, 0, off.width, off.height);
+          octx.globalCompositeOperation = 'destination-in';
+          octx.drawImage(maskCanvas, 0, 0, off.width, off.height);
+        } else {
+          octx.globalCompositeOperation = 'source-atop';
+          octx.globalAlpha = 0.55;
+          octx.fillStyle = curColor;
+          octx.fillRect(0, 0, off.width, off.height);
+        }
+        ctx.drawImage(off, 0, 0);
+      }
+      if (showMask.checked){
+        ctx.save();
+        ctx.globalAlpha = 0.25;
+        ctx.drawImage(tintCanvas, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
+      }
+      window.__CFG_RENDERED = true;
+    }
+
+    function processImage(){
+      setStatus('Выделяем мебель на фото…');
+      getSession().then(function(sess){
+        var W = img.naturalWidth, H = img.naturalHeight;
+        var dispW = Math.min(W, 1100), dispH = Math.round(H * dispW / W);
+        canvas.width = dispW; canvas.height = dispH;
+        var mc = document.createElement('canvas'); mc.width = 320; mc.height = 320;
+        mc.getContext('2d').drawImage(img, 0, 0, 320, 320);
+        var d = mc.getContext('2d').getImageData(0, 0, 320, 320).data;
+        var x = new Float32Array(3 * 320 * 320);
+        var mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+        for (var p = 0; p < 320 * 320; p++){
+          for (var c = 0; c < 3; c++) x[c * 102400 + p] = (d[p * 4 + c] / 255 - mean[c]) / std[c];
+        }
+        return sess.run({ 'input.1': new ort.Tensor('float32', x, [1, 3, 320, 320]) });
+      }).then(function(outs){
+        var out = outs[Object.keys(outs)[0]];
+        var mdata = out.data;
+        maskCanvas.width = 320; maskCanvas.height = 320;
+        var mctx = maskCanvas.getContext('2d');
+        var im = mctx.createImageData(320, 320);
+        for (var i = 0; i < 102400; i++){
+          var v = mdata[i] * 255; if (v < 0) v = 0; if (v > 255) v = 255;
+          im.data[i * 4 + 3] = v;
+        }
+        mctx.putImageData(im, 0, 0);
+        tintCanvas.width = 320; tintCanvas.height = 320;
+        var tctx = tintCanvas.getContext('2d');
+        tctx.drawImage(maskCanvas, 0, 0);
+        tctx.globalCompositeOperation = 'source-in';
+        tctx.fillStyle = '#e33'; tctx.fillRect(0, 0, 320, 320);
+        ready = true;
+        hint.hidden = true; canvas.hidden = false; panel.hidden = false;
+        setStatus('');
+        render();
+        window.__CFG_DONE = true;
+      }).catch(function(e){
+        console.error(e);
+        setStatus('Не получилось обработать это фото — попробуйте другой снимок (лучше при дневном свете, вся мебель в кадре).');
+      });
+    }
+
+    function loadFile(f){
+      if (!f || f.type.indexOf('image/') !== 0){ setStatus('Нужен файл-фотография.'); return; }
+      setStatus('Читаем фото…');
+      var rd = new FileReader();
+      rd.onload = function(){ img.onload = processImage; img.src = rd.result; };
+      rd.readAsDataURL(f);
+    }
+
+    document.getElementById('pickBtn').onclick = function(){ fileInp.click(); };
+    document.getElementById('demoBtn').onclick = function(){
+      setStatus('Берём пример из мастерской…');
+      img.onload = processImage; img.src = 'assets/work_05.jpg';
+    };
+    document.getElementById('resetBtn').onclick = function(){
+      ready = false; curColor = '';
+      canvas.hidden = true; panel.hidden = true; hint.hidden = false;
+      tryName.textContent = 'Оригинал'; orderColor.textContent = 'оригинал';
+      showMask.checked = false; setStatus(''); fileInp.value = '';
+    };
+    fileInp.onchange = function(){ loadFile(fileInp.files[0]); };
+    ['dragover', 'dragleave', 'drop'].forEach(function(ev){
+      drop.addEventListener(ev, function(e){
+        e.preventDefault();
+        drop.classList.toggle('over', ev === 'dragover');
+        if (ev === 'drop') loadFile(e.dataTransfer.files[0]);
+      });
+    });
+    showMask.onchange = render;
+
+    // Палитра — те же ткани, что в разделе выше
+    F_BLUE.forEach(function(f, i){
+      var b = document.createElement('button');
+      b.className = 'sw'; b.style.background = f.color; b.title = f.name;
+      b.setAttribute('aria-label', f.name);
+      function apply(){
+        curColor = f.css === 'none' ? '' : f.color;
+        tryName.textContent = f.name;
+        orderColor.textContent = f.name.toLowerCase();
+        var act = trySw.querySelectorAll('.sw');
+        for (var k = 0; k < act.length; k++) act[k].classList.toggle('active', k === i);
+        render();
+      }
+      b.addEventListener('mouseenter', apply);
+      b.addEventListener('click', apply);
+      trySw.appendChild(b);
+    });
+
+    if (location.search.indexOf('cfg=1') > -1) document.getElementById('demoBtn').click();
+  })();
 </script>
 
 </body>
